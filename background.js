@@ -9,6 +9,7 @@ const DEFAULTS = {
   sortEnabled: false,
   sortMode: 'frequency',
   rules: [],
+  hiddenTags: [],
   highlightMode: 'border-left',
   bgOpacity: 0.10,
 };
@@ -38,7 +39,10 @@ async function ensureValidSettings() {
       enabled:       raw.enabled !== false,
       sortEnabled:   raw.sortEnabled === true,
       sortMode:      raw.sortMode || 'frequency',
-      rules:         Array.isArray(raw.rules) ? raw.rules : [],
+      rules:         Array.isArray(raw.rules)
+        ? raw.rules.filter(r => r && typeof r === 'object' && typeof r.tag === 'string' && r.tag)
+        : [],
+      hiddenTags:    Array.isArray(raw.hiddenTags) ? raw.hiddenTags : [],
       highlightMode: raw.highlightMode || 'border-left',
       bgOpacity:     typeof raw.bgOpacity === 'number' ? raw.bgOpacity : 0.10,
     };
@@ -51,35 +55,18 @@ async function ensureValidSettings() {
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────
 
-chrome.runtime.onInstalled.addListener(function (details) {
+chrome.runtime.onInstalled.addListener(function () {
   ensureValidSettings();
-
-  // When extension updates, nudge all open Tailscale tabs to rescan
-  if (details.reason === 'update') {
-    signalRescan();
-  }
 });
 
 chrome.runtime.onStartup.addListener(function () {
   ensureValidSettings();
 });
 
-// ── Rescan signaling (storage-based, works without tabs permission) ────────
-
-function signalRescan() {
-  try {
-    chrome.storage.local.set({ tsRescanRequest: Date.now() });
-  } catch (_) {}
-}
-
 // ── External commands from popup ──────────────────────────────────────────
 
 chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
-  if (msg.action === 'rescan') {
-    signalRescan();
-    sendResponse({ ok: true });
-  }
-  // Also handle validate-settings so popup can ask the SW to fix storage
+  // Handle validate-settings so popup can ask the SW to fix storage
   if (msg.action === 'validateSettings') {
     ensureValidSettings().then(function () {
       sendResponse({ ok: true });

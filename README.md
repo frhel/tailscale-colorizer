@@ -1,6 +1,6 @@
 # Tailscale Tag Colorizer
 
-A Chrome extension (Manifest V3) that colorizes machines on the [Tailscale admin console](https://login.tailscale.com/admin/machines) by their tags. Tag-based colorization for Tailscale fleets.
+A Chrome extension (Manifest V3) that colorizes machines on the [Tailscale admin console](https://console.tailscale.com/admin/machines) by their tags. Tag-based colorization for Tailscale fleets.
 
 ---
 
@@ -16,7 +16,7 @@ A Chrome extension (Manifest V3) that colorizes machines on the [Tailscale admin
 
 - **Enable/disable toggle** — flip all colorization on or off instantly from the popup. Disabling preserves all rules and settings.
 
-- **Sort by tag** — reorder the machines table so rows with the same tag cluster together. Supports two sort strategies and per-tag exclusion (see [Sorting](#sorting)).
+- **Sort by tag** — reorder the machines table so rows with the same tag cluster together. Supports two sort strategies and a per-tag `SORTED` / `SKIP` switch (see [Sorting](#sorting)).
 
 - **Multi-tag machines** — machines with multiple tags get per-pill coloring *plus* stacked left-border stripes with separators, or an averaged background tint depending on mode.
 
@@ -24,7 +24,7 @@ A Chrome extension (Manifest V3) that colorizes machines on the [Tailscale admin
 
 - **Context invalidation guard** — if the extension is reloaded or updated while a Tailscale tab is open, the content script detects the dead context and gracefully tears itself down.
 
-- **Defensive DOM observation** — a busy flag and cooldown timer prevent MutationObserver-driven scan feedback loops when the extension itself modifies the DOM.
+- **Defensive DOM observation** — a busy flag plus a throttled (never dropped) rescan prevent MutationObserver-driven feedback loops when the extension itself modifies the DOM.
 
 ---
 
@@ -35,12 +35,13 @@ A Chrome extension (Manifest V3) that colorizes machines on the [Tailscale admin
 | File | Purpose |
 |------|---------|
 | `manifest.json` | Extension manifest (Manifest V3): permissions, content script injection, background service worker, popup |
-| `background.js` | Service worker — validates storage on startup/install/update, handles `rescan` messages from popup |
-| `content.js` | Injected into `login.tailscale.com` — discovers tags, colorizes rows/pills, handles sorting, observes DOM mutations |
+| `background.js` | Service worker — validates storage on startup/install/update |
+| `content.js` | Injected into `console.tailscale.com/admin/machines` — discovers tags, colorizes rows/pills, handles sorting, observes DOM mutations |
 | `popup.html` | Popup UI structure — toggles, mode selectors, rules list, footer buttons |
-| `popup.js` | Popup logic — reads/writes settings to `chrome.storage.local`, renders rule rows, broadcasts rescans |
+| `popup.js` | Popup logic — reads/writes settings to `chrome.storage.local`, renders rule rows, sends Force rescan messages to open tabs |
 | `popup.css` | Popup styles — dark theme with CSS custom properties |
 | `icons/` | Extension icons at 16×16, 48×48, and 128×128 |
+| `test/smoke.mjs` | Zero-dependency smoke test — drives `content.js` in headless Chrome against a replica table |
 
 ### Data flow
 
@@ -61,9 +62,9 @@ A Chrome extension (Manifest V3) that colorizes machines on the [Tailscale admin
 ```
 
 1. **Popup writes** to `chrome.storage.local` under the key `tsColorizerSettings`.
-2. **Content script listens** for `chrome.storage.onChanged` and reloads settings, then re-runs `scanAndColorize()`.
+2. **Content script listens** for `chrome.storage.onChanged`, updates its settings and repaints in place (`scanAndColorize({ force: true })`) — no teardown, so nothing blanks out mid-change.
 3. **Background service worker** validates storage on install/startup/update and can be asked to fix corrupted settings.
-4. **Rescan requests** from the popup travel via `chrome.tabs.sendMessage` when a Tailscale tab is open, or via a storage key (`tsRescanRequest`) as a fallback — the content script watches both.
+4. **Rescan requests** are only sent for the explicit **Force rescan** button (`chrome.tabs.sendMessage`). Settings never need a message — storage already carries them.
 
 This is a **storage-based broadcast pattern** — the popup never sends settings directly to the content script. All settings changes are written to storage; the content script picks them up through its `onChanged` listener. This avoids fragile direct messaging and keeps the content script as the single source of truth for what the DOM should look like.
 
@@ -73,21 +74,21 @@ This is a **storage-based broadcast pattern** — the popup never sends settings
 init()
   ├── injectStyles()          ← CSS for row borders, SVG icon fixes
   ├── loadSettings()          ← read from chrome.storage.local
-  ├── scanAndColorize()       ← initial scan
-  └── startObserver()         ← watch for new rows / table swaps
+  ├── scanAndColorize()       ← initial scan (no-op while disabled)
+  └── startObserver()         ← always started: enabling later must not need a reload
 
-onChanged → removeAllColorization() → scanAndColorize()
-onChanged (tsRescanRequest) → rescan() → loadSettings() → scanAndColorize()
+onChanged (settings) → repaint in place; teardown only when the master toggle goes off
+chrome.runtime.onMessage { action: 'rescan' } → rescan() → loadSettings() → scanAndColorize({ force })
 ```
 
 ### Observer pattern
 
-A `MutationObserver` on `table.tb` (and a second observer on `document.body` for table replacement) triggers `debouncedScan()` whenever child nodes are added. The debounce (300ms) coalesces rapid DOM changes (e.g., a batch of rows changing at once after filtering or pagination).
+A `MutationObserver` on `table.tb` (and a second observer on `document.body` that re-binds the first one whenever Tailscale replaces the table) triggers `debouncedScan()` whenever child nodes are added. The debounce (300ms) coalesces rapid DOM changes (e.g., a batch of rows changing at once after filtering or pagination).
 
 Two guards protect against feedback loops:
 
 - **Busy flag** (`busy = true` during `scanAndColorize`): the observer ignores mutations triggered by the extension's own DOM modifications.
-- **Cooldown** (`Date.now() - lastScanTime < 1000`): prevents more than one full scan per second, blocking any rapid-fire mutations from causing a storm.
+- **Throttle** (`SCAN_GAP = 1000`): at most one observer-triggered scan per second — and a throttled scan is **rescheduled**, never dropped, so a newly added machine is never left uncolored.
 
 ### Context invalidation guard
 
@@ -152,7 +153,12 @@ The **Sort by tag** toggle in the popup controls whether the machines table is r
 
 ### Per-tag sort exclusion
 
-Each tag rule has a `sortable` property (default `true`). In the popup, each tag row shows a sort-toggle button (▼). Clicking it marks the tag as excluded from sorting (⊘). Machines whose *only* sortable tags are all excluded fall to the bottom of the table alongside untagged machines.
+Each tag rule has a `sortable` property (default `true`). Each tag row in the popup shows a pill labelled **SORTED** or **SKIP** — the label *is* the state, so there is no glyph to interpret.
+
+- **SORTED** (accent): the tag is used when picking a machine's sort key.
+- **SKIP** (muted): the tag is ignored by sorting but stays colored.
+
+Machines whose *only* sortable tags are all skipped fall to the bottom of the table alongside untagged machines.
 
 ### Snapshot and restore
 
@@ -210,9 +216,9 @@ The fallback includes a "Retry" button that reloads the popup.
 
 Covered in [Architecture Overview](#context-invalidation-guard). The `isAlive()` / `teardown()` pattern is the first check in every code path that touches `chrome.*` APIs.
 
-### Busy guard + cooldown
+### Busy guard + throttle
 
-Covered in [Observer pattern](#observer-pattern). The combination of the `busy` flag and the 1000ms cooldown prevents the MutationObserver from triggering scans while the extension is modifying the DOM or from firing rapid successive scans.
+Covered in [Observer pattern](#observer-pattern). The `busy` flag keeps the MutationObserver from reacting to the extension's own DOM writes, and the 1-second throttle (which reschedules instead of dropping scans) bounds how often page churn can trigger a repaint.
 
 ### Debounced scanning
 
@@ -230,6 +236,7 @@ All settings are stored under the key `tsColorizerSettings` in `chrome.storage.l
 | `sortEnabled` | `boolean` | `false` | Whether to reorder the machines table by tag. |
 | `sortMode` | `string` | `"frequency"` | Sort strategy. `"frequency"` groups by most-shared sortable tag; `"alphabetical"` sorts by first sortable tag. |
 | `rules` | `array` | `[]` | Array of tag rule objects. Each has shape `{ tag: string, color: string, sortable: boolean }`. Auto-populated by discovery; colors can be customized in the popup. |
+| `hiddenTags` | `array` | `[]` | Tags the user deleted. Auto-discovery must not re-create a rule for them; cleared by **Restore hidden tags** or **Clear all rules**. |
 | `highlightMode` | `string` | `"border-left"` | Row-level colorization mode. One of `"border-left"`, `"bg-tint"`, `"both"`, `"pill-only"`. |
 | `bgOpacity` | `number` | `0.10` | Background tint opacity, range 0.03–0.20 (controlled by a slider mapping 3–20). |
 
@@ -251,6 +258,14 @@ Each element in the `rules` array:
 | `color` | `string` | Hex color string with leading `#` (e.g., `"#ef4444"`). Assigned by the deterministic palette on discovery; editable in the popup. |
 | `sortable` | `boolean` | Whether this tag participates in sorting. Default `true` on auto-created rules. |
 
+### Rule lifecycle
+
+1. **Discovery** — a tag pill found on the page with no rule gets a palette color and `sortable: true`.
+2. **Delete** — removing a rule moves the tag into `hiddenTags`, so the next scan cannot resurrect it (the old behaviour re-created the rule immediately, which made deleting look broken).
+3. **Restore** — **Restore hidden tags (n)** clears `hiddenTags`; the next scan re-creates the rules with the same deterministic palette colors.
+
+Rules are never dropped automatically when a tag is absent from the page — a filtered or partially loaded view would otherwise wipe your colour choices. Rules go away only when you delete them or click **Clear all rules**.
+
 ### Storage validation in background.js
 
 The background service worker validates settings on every startup and update. It:
@@ -259,8 +274,6 @@ The background service worker validates settings on every startup and update. It
 2. Coerces each known field to its correct type (`enabled` to boolean, `rules` to array, `bgOpacity` to number, etc.).
 3. Spreads unknown keys through so future settings additions aren't lost.
 4. Falls back to defaults if validation fails entirely.
-
-A separate storage key `tsRescanRequest` (a timestamp) is used as a signal for the content script to rescan. This allows rescans to be triggered even when no Tailscale tabs are open (via storage) and without requiring the `tabs` permission for direct messaging.
 
 ---
 
@@ -280,9 +293,9 @@ No build step, package manager, or compilation is required. The extension is pur
 
 | Permission | Reason |
 |-----------|--------|
-| `storage` | Read/write settings and rescan signals via `chrome.storage.local`. |
-| `tabs` | Query open Tailscale tabs to broadcast rescan messages directly. |
-| `host_permissions: https://login.tailscale.com/*` | Inject `content.js` into the Tailscale admin console. |
+| `storage` | Read/write settings via `chrome.storage.local`. |
+| `tabs` | Query open Tailscale tabs to send Force rescan messages directly. |
+| `host_permissions: https://console.tailscale.com/admin/machines*` | Inject `content.js` into the Tailscale admin console. |
 
 ---
 
@@ -298,6 +311,8 @@ tailscale-extension/
 ├── popup.html          # Popup UI
 ├── popup.js            # Popup logic
 ├── popup.css           # Popup styles
+├── test/
+│   └── smoke.mjs       # Headless-Chrome smoke test (Node 22+)
 ├── icons/
 │   ├── icon16.png
 │   ├── icon48.png
@@ -311,9 +326,10 @@ tailscale-extension/
 The extension loads directly from source. To test changes:
 
 1. Make your edits.
-2. Go to `chrome://extensions`.
-3. Click the **reload** icon (↻) on the extension card.
-4. Refresh any open Tailscale admin tabs.
+2. Run `node test/smoke.mjs` (Node 22+ for global `WebSocket`) — syntax-checks the scripts and drives `content.js` against a replica Tailscale table in headless Chrome (no npm install; uses `$CHROME` or the newest puppeteer-cache Chrome).
+3. Go to `chrome://extensions`.
+4. Click the **reload** icon (↻) on the extension card.
+5. Refresh any open Tailscale admin tabs.
 
 ### Coding conventions
 
@@ -328,19 +344,19 @@ The extension loads directly from source. To test changes:
 
 - **Page structure dependency**: Tag discovery relies on specific CSS classes (`span.text-text-muted`, `[class*="rounded-full"]`) and the `table.tb` selector. If Tailscale changes their admin console markup, the extension may stop discovering tags until the selectors are updated.
 
-- **Single-page behavior**: The extension only operates on `https://login.tailscale.com/*`. Other Tailscale deployments (self-hosted coordination servers, custom domains) are not supported without modifying `host_permissions` and content script matches in `manifest.json`.
+- **Single-page behavior**: The extension only operates on `https://console.tailscale.com/admin/machines*`. Other Tailscale deployments (self-hosted coordination servers, custom domains, the legacy `login.tailscale.com` host) are not supported without modifying `host_permissions` and content script matches in `manifest.json`.
 
-- **No cross-tab tag sharing**: Each tab discovers tags independently. If you open two Tailscale admin tabs and manually add a tag rule in one popup, the rules are shared via storage, but scanning in one tab does not automatically scan the other — the other tab picks up the new settings via `onChanged` and rescans.
+- **Independent tag discovery per tab**: Each tab discovers tags independently, but rules and settings are shared through storage, so a change made in the popup repaints every open Tailscale tab via `onChanged`.
 
 - **Sorting with dynamic content**: When new rows are added after sorting is enabled (e.g., infinite scroll loads more machines), they will appear at the natural DOM position, not in sorted order, until the next scan. The MutationObserver will detect the new rows and trigger a rescan, which will re-sort.
 
-- **Large tables**: Scanning and sorting very large machine tables (hundreds or thousands of rows) may cause a brief visual flicker as the DOM is rewritten. The busy flag prevents observer feedback loops during this time, but the operation itself is synchronous DOM manipulation.
+- **Large tables**: Scanning is now in-place (rows and pills are patched, not rebuilt), and sorting only moves rows that are actually out of position, so a repaint does not blank the table. Very large tables still cost a synchronous DOM pass per scan.
 
 - **Extension update races**: When the extension updates while a Tailscale tab is open, the content script's context is invalidated. The `isAlive()` guard prevents errors, but the user must **refresh the tab** to re-inject the new content script. A future enhancement could auto-refresh or prompt the user.
 
-- **No data persistence for removed machines**: If a machine is deleted from Tailscale, its rule persists in settings. Rules are only cleaned up manually via the "Clear all rules" button or by deleting individual rules. There is no automatic garbage collection of unused rules.
+- **No data persistence for removed machines**: If a machine is deleted from Tailscale, its tag rule stays until you delete it in the popup or click **Clear all rules**. Deleting a rule individually tombstones it immediately.
 
-- **`chrome.tabs.sendMessage` can fail silently**: When no Tailscale tab is open, `broadcast()` catches the error and falls back to the storage-based rescan signal (`tsRescanRequest`). This is intentional but might cause a slight delay if the user opens the tab after changing settings.
+- **`chrome.tabs.sendMessage` can fail silently**: If no Tailscale tab is open, **Force rescan** has nothing to talk to. Settings changes are unaffected — they travel through storage.
 
 ---
 

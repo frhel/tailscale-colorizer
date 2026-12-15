@@ -8,13 +8,16 @@
   const $ = (id) => document.getElementById(id);
 
   // ── State ──────────────────────────────────────────────────────────────
-  let rules = [];               // [{ tag, color }]
+  let stored = {};              // raw settings object, kept so unknown keys survive
+  let rules = [];               // [{ tag, color, sortable? }]
+  let hiddenTags = [];          // deleted tags — discovery must not resurrect them
   let enabled = true;
   let sortEnabled = false;
   let sortMode = 'frequency';
   let highlightMode = 'border-left';
   let bgOpacity = 0.10;
   let saveTimer = null;
+  let lastSaved = '';           // JSON of our last write, so our own save doesn't re-render
 
   // ── Safe storage wrapper ───────────────────────────────────────────────
   // Guards against chrome.storage being undefined in corrupted browser states.
@@ -42,7 +45,11 @@
     } catch (_) { raw = null; }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = {};
 
-    rules         = Array.isArray(raw.rules) ? raw.rules : [];
+    stored        = raw;
+    rules         = Array.isArray(raw.rules)
+      ? raw.rules.filter(function (r) { return r && typeof r === 'object' && typeof r.tag === 'string' && r.tag; })
+      : [];
+    hiddenTags    = Array.isArray(raw.hiddenTags) ? raw.hiddenTags : [];
     enabled       = raw.enabled !== false;
     sortEnabled   = raw.sortEnabled === true;
     sortMode      = raw.sortMode || 'frequency';
@@ -52,8 +59,14 @@
 
   function saveSettingsNow() {
     clearTimeout(saveTimer);
+    // Spread the object we read so keys from other versions survive the write
+    const payload = {
+      ...stored, enabled, sortEnabled, sortMode, rules, hiddenTags, highlightMode, bgOpacity,
+    };
+    stored = payload;
+    lastSaved = JSON.stringify(payload);
     try {
-      storage.set({ tsColorizerSettings: { enabled, sortEnabled, sortMode, rules, highlightMode, bgOpacity } });
+      storage.set({ tsColorizerSettings: payload });
     } catch (_) { /* storage gone — nothing we can do */ }
   }
 
@@ -96,6 +109,12 @@
         if (list) list.appendChild(buildRow(rule, idx));
       });
     }
+
+    var restore = $('restoreHiddenBtn');
+    if (restore) {
+      restore.style.display = hiddenTags.length ? 'block' : 'none';
+      restore.textContent = 'Restore hidden tags (' + hiddenTags.length + ')';
+    }
   }
 
   function buildRow(rule, idx) {
@@ -120,12 +139,11 @@
       swatch.style.backgroundColor = input.value;
     };
 
-    // Only save + broadcast when the user confirms the color
+    // Only save when the user confirms the color
     input.onchange = function () {
       rule.color = input.value;
       swatch.style.backgroundColor = input.value;
       saveSettingsNow();
-      broadcast();
     };
 
     var tagWrap = document.createElement('div');
@@ -141,25 +159,31 @@
     del.title = 'Remove rule';
     del.onclick = function () {
       rules.splice(idx, 1);
+      // Tombstone it, or the next scan re-discovers the tag and recreates the rule
+      var key = (rule.tag || '').toLowerCase();
+      if (key && !hiddenTags.some(function (t) { return String(t).toLowerCase() === key; })) {
+        hiddenTags.push(rule.tag);
+      }
       saveSettingsNow();
       render();
-      broadcast();
     };
 
-    // Sort-inclusion toggle (per-tag)
+    // Sort participation — state is the label, so there is nothing to decode
     var sortable = rule.sortable !== false;  // default true
     var sortBtn = document.createElement('button');
-    sortBtn.className = 'rule-sort-toggle' + (sortable ? '' : ' excluded');
-    sortBtn.innerHTML = sortable ? '&#9660;' : '&#8854;';  // ▼ or ⊘
-    sortBtn.title = sortable ? 'Included in sort — click to exclude' : 'Excluded from sort — click to include';
+    function paintSortBtn() {
+      sortBtn.className = 'rule-sort' + (sortable ? '' : ' skip');
+      sortBtn.textContent = sortable ? 'SORTED' : 'SKIP';
+      sortBtn.title = sortable
+        ? 'Participates in sorting — click to leave this tag out of sorting'
+        : 'Ignored by sorting, still colored — click to sort by this tag again';
+    }
+    paintSortBtn();
     sortBtn.onclick = function () {
       sortable = !sortable;
       rule.sortable = sortable;
-      sortBtn.className = 'rule-sort-toggle' + (sortable ? '' : ' excluded');
-      sortBtn.innerHTML = sortable ? '&#9660;' : '&#8854;';
-      sortBtn.title = sortable ? 'Included in sort — click to exclude' : 'Excluded from sort — click to include';
+      paintSortBtn();
       saveSettingsNow();
-      broadcast();
     };
 
     d.appendChild(swatch);
@@ -188,21 +212,18 @@
   }
 
   // ── Broadcast rescan to content script ──────────────────────────────────
+  // Only "Force rescan" needs this. Settings travel through storage, which the
+  // content script already listens to — messaging as well would repaint twice.
 
-  async function broadcast() {
+  async function requestRescan() {
     try {
       var tabs = await chrome.tabs.query({ url: 'https://console.tailscale.com/admin/machines*' });
-      for (var i = 0; i < tabs.length; i++) {
-        chrome.tabs.sendMessage(tabs[i].id, { action: 'rescan' }).catch(function () {});
-      }
-      if (tabs.length === 0) {
-        // No tabs open — signal through storage so content script picks it up later
-        try { storage.set({ tsRescanRequest: Date.now() }); } catch (_) {}
-      }
+      await Promise.all(tabs.map(function (tab) {
+        return chrome.tabs.sendMessage(tab.id, { action: 'rescan' }).catch(function () {});
+      }));
+      return tabs.length;
     } catch (_) {
-      // tabs permission missing or API down — signal via storage + service worker
-      try { storage.set({ tsRescanRequest: Date.now() }); } catch (_) {}
-      try { chrome.runtime.sendMessage({ action: 'rescan' }).catch(function () {}); } catch (_) {}
+      return 0;  // no tabs permission, or no Tailscale tab open — nothing to scan
     }
   }
 
@@ -214,14 +235,12 @@
       enabled = t.checked;
       if ($('toggleLabel')) $('toggleLabel').textContent = enabled ? 'Enabled' : 'Disabled';
       saveSettingsNow();
-      broadcast();
     };
 
     var m = $('highlightMode');
     if (m) m.onchange = function () {
       highlightMode = m.value;
       saveSettingsNow();
-      broadcast();
     };
 
     var s = $('bgOpacity');
@@ -229,54 +248,44 @@
       bgOpacity = parseInt(s.value) / 100;
       if ($('opacityValue')) $('opacityValue').textContent = s.value + '%';
       saveSettings();
-      broadcast();
     };
 
-    var add = $('addRuleBtn');
-    if (add) add.onclick = function () {
-      var tag = prompt('Enter a tag (e.g. tag:mything):');
-      if (tag && tag.trim()) {
-        rules.push({ tag: tag.trim(), color: '#7c8aff', sortable: true });
-        saveSettingsNow();
-        render();
-        broadcast();
-      }
+    var restore = $('restoreHiddenBtn');
+    if (restore) restore.onclick = function () {
+      if (!hiddenTags.length) return;
+      hiddenTags = [];
+      saveSettingsNow();
+      render();
     };
 
     var scan = $('scanBtn');
     if (scan) scan.onclick = function () {
-      broadcast().then(function () {
-        scan.textContent = 'Scanning...';
-        setTimeout(async function () {
-          await loadSettings();
-          render();
-          scan.textContent = 'Scan now';
-        }, 1200);
+      scan.textContent = 'Scanning...';
+      requestRescan().then(function () {
+        scan.textContent = 'Force rescan';
       });
     };
 
     var reset = $('resetBtn');
     if (reset) reset.onclick = function () {
-      if (!rules.length) return;
-      if (!confirm('Clear all rules? This cannot be undone.')) return;
+      if (!rules.length && !hiddenTags.length) return;
+      if (!confirm('Clear all tag rules and hidden tags? Colors reset to auto-assigned.')) return;
       rules = [];
+      hiddenTags = [];
       saveSettingsNow();
       render();
-      broadcast();
     };
 
     var sort = $('sortToggle');
     if (sort) sort.onchange = function () {
       sortEnabled = sort.checked;
       saveSettingsNow();
-      broadcast();
     };
 
     var sortModeSel = $('sortMode');
     if (sortModeSel) sortModeSel.onchange = function () {
       sortMode = sortModeSel.value;
       saveSettingsNow();
-      broadcast();
     };
   }
 
@@ -301,9 +310,9 @@
   try {
     if (storage.available) {
       chrome.storage.onChanged.addListener(function (changes, area) {
-        if (area === 'local' && changes.tsColorizerSettings) {
-          loadSettings().then(render).catch(function () {});
-        }
+        if (area !== 'local' || !changes.tsColorizerSettings) return;
+        if (JSON.stringify(changes.tsColorizerSettings.newValue) === lastSaved) return;
+        loadSettings().then(render).catch(function () {});
       });
     }
   } catch (_) {}

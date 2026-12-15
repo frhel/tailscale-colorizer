@@ -301,37 +301,59 @@ header h1 {
   color: var(--danger);
 }
 
-/* ── Per-tag sort toggle ─────────────────────────────────────────────── */
+/* ── Per-tag sort state pill ──────────────────────────────────────────── */
 
-.rule-sort-toggle {
-  width: 28px;
-  height: 28px;
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 14px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.15s;
+.rule-sort {
   flex-shrink: 0;
-  line-height: 1;
-}
-
-.rule-sort-toggle:hover {
-  background: rgba(124, 138, 255, 0.15);
+  padding: 3px 7px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: rgba(124, 138, 255, 0.18);
   color: var(--accent);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: all 0.15s;
 }
 
-.rule-sort-toggle.excluded {
-  color: var(--border);
+.rule-sort:hover {
+  background: rgba(124, 138, 255, 0.32);
 }
 
-.rule-sort-toggle.excluded:hover {
+.rule-sort.skip {
+  background: transparent;
+  border-color: var(--border);
   color: var(--text-muted);
-  background: rgba(255, 255, 255, 0.05);
+  font-weight: 500;
+}
+
+.rule-sort.skip:hover {
+  color: var(--text);
+  border-color: var(--text-muted);
+}
+
+/* ── Restore hidden tags ─────────────────────────────────────────────── */
+
+.restore-link {
+  display: none;
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px;
+  background: transparent;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.restore-link:hover {
+  color: var(--text);
+  border-color: var(--text-muted);
 }
 
 /* ── Buttons ─────────────────────────────────────────────────────────── */
@@ -350,16 +372,6 @@ header h1 {
 .btn-sm {
   padding: 4px 10px;
   font-size: 12px;
-}
-
-.btn-primary {
-  background: var(--accent);
-  color: white;
-  border-color: var(--accent);
-}
-
-.btn-primary:hover {
-  opacity: 0.9;
 }
 
 .btn-secondary {
@@ -385,7 +397,7 @@ footer {
 }
 
 footer .btn {
-  flex: 1;
+  flex: 0 0 auto;
   text-align: center;
 }
 

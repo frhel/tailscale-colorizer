@@ -57,17 +57,17 @@
   <section class="rules-section">
     <div class="rules-header">
       <h2>Tags</h2>
-      <button id="addRuleBtn" class="btn btn-sm">+ Add</button>
     </div>
     <div id="rulesList" class="rules-list"></div>
     <div id="emptyState" class="empty-state">
-      No tags discovered yet.<br>Open the Tailscale Machines page and click Scan now.
+      No tags discovered yet.<br>Open the Tailscale Machines page and click Force rescan.
     </div>
+    <button id="restoreHiddenBtn" class="restore-link"></button>
   </section>
 
   <footer>
-    <button id="scanBtn" class="btn btn-primary">Scan now</button>
-    <button id="resetBtn" class="btn btn-secondary">Clear all rules</button>
+    <button id="scanBtn" class="btn btn-secondary btn-sm">Force rescan</button>
+    <button id="resetBtn" class="btn btn-secondary btn-sm">Clear all rules</button>
     <div class="donate">
       <a href="https://buymeacoffee.com/fho1" target="_blank" rel="noopener">☕ Buy me a coffee</a>
     </div>

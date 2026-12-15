@@ -22,6 +22,7 @@
     sortEnabled: false,
     sortMode: 'frequency',
     rules: [],            // { tag, color, sortable? }[] — populated by discovery
+    hiddenTags: [],       // tags the user deleted — discovery must not resurrect them
     highlightMode: 'border-left',
     bgOpacity: 0.10,
   };
@@ -29,11 +30,14 @@
   // ── State ──────────────────────────────────────────────────────────────
   let settings = { ...DEFAULT_SETTINGS };
   let observer = null;
+  let bodyObserver = null;
   let scanTimer = null;
   let pendingSave = false;
+  let saveDirty = false;
   let dead = false;
   let busy = false;           // true while we're doing our own DOM work
   let lastScanTime = 0;       // timestamp of last scanAndColorize completion
+  const SCAN_GAP = 1000;      // min gap between observer-triggered scans
 
   // ── Context guard ───────────────────────────────────────────────────────
   // After extension reload/update, chrome.runtime.id becomes undefined.
@@ -58,11 +62,30 @@
 
   function teardown() {
     if (observer) { observer.disconnect(); observer = null; }
+    if (bodyObserver) { bodyObserver.disconnect(); bodyObserver = null; }
     clearTimeout(scanTimer);
     removeAllColorization();
   }
 
   // ── Settings I/O ───────────────────────────────────────────────────────
+
+  /** Merge stored settings over defaults, keeping keys we don't know about
+      so a newer/older config version is never rewritten by this one. */
+  function mergeSettings(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = {};
+    return {
+      ...raw,
+      enabled:       raw.enabled !== false,
+      sortEnabled:   raw.sortEnabled === true,
+      sortMode:      raw.sortMode || 'frequency',
+      rules:         Array.isArray(raw.rules)
+        ? raw.rules.filter(r => r && typeof r === 'object' && typeof r.tag === 'string' && r.tag)
+        : [],
+      hiddenTags:    Array.isArray(raw.hiddenTags) ? raw.hiddenTags : [],
+      highlightMode: raw.highlightMode || 'border-left',
+      bgOpacity:     typeof raw.bgOpacity === 'number' ? raw.bgOpacity : 0.10,
+    };
+  }
 
   async function loadSettings() {
     if (!isAlive()) return;
@@ -73,46 +96,38 @@
     } catch {
       raw = null;
     }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = {};
-    settings = {
-      enabled:       raw.enabled !== false,
-      sortEnabled:   raw.sortEnabled === true,
-      sortMode:      raw.sortMode || 'frequency',
-      rules:         Array.isArray(raw.rules) ? raw.rules : [],
-      highlightMode: raw.highlightMode || 'border-left',
-      bgOpacity:     typeof raw.bgOpacity === 'number' ? raw.bgOpacity : 0.10,
-    };
+    settings = mergeSettings(raw);
   }
 
   function saveSettings() {
     if (!isAlive()) return;
-    if (pendingSave) return;
+    if (pendingSave) { saveDirty = true; return; }
     pendingSave = true;
     setTimeout(async () => {
-      if (!isAlive()) { pendingSave = false; return; }
+      if (!isAlive()) { pendingSave = false; saveDirty = false; return; }
       try {
         await chrome.storage.local.set({ tsColorizerSettings: settings });
       } catch (_) { /* context lost */ }
       pendingSave = false;
+      if (saveDirty) { saveDirty = false; saveSettings(); }
     }, 300);
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (!isAlive()) return;
-    if (area === 'local' && changes.tsColorizerSettings) {
+    if (area !== 'local') return;
+    if (changes.tsColorizerSettings) {
+      var wasEnabled = settings.enabled;
       var wasSortEnabled = settings.sortEnabled;
-      settings = changes.tsColorizerSettings.newValue || { ...DEFAULT_SETTINGS };
-      removeAllColorization();
-      if (settings.enabled) {
-        scanAndColorize();
-        // Restore original order if user toggled sort off
-        if (!settings.sortEnabled && wasSortEnabled) {
-          restoreOriginalOrder();
-        }
+      settings = mergeSettings(changes.tsColorizerSettings.newValue);
+      if (!settings.enabled) {
+        // Teardown is only for "extension off" — never for a style change
+        if (wasEnabled) restoreOriginalOrder();
+        removeAllColorization();
+        return;
       }
-    }
-    if (area === 'local' && changes.tsRescanRequest) {
-      rescan().catch(function () {});  // context might be dead
+      if (wasSortEnabled && !settings.sortEnabled) restoreOriginalOrder();
+      scanAndColorize({ force: true });
     }
   });
 
@@ -138,11 +153,14 @@
     return map;
   }
 
-  /** Ensure every discovered tag has a rule — auto-assign if missing. */
+  /** Ensure every discovered tag has a rule — auto-assign if missing.
+      Tags in hiddenTags (deleted by the user) are never re-created. */
   function ensureRulesForTags(discovered) {
+    const hidden = new Set(settings.hiddenTags.map(t => String(t).toLowerCase()));
     let changed = false;
     for (const tag of discovered) {
       const key = tag.toLowerCase();
+      if (hidden.has(key)) continue;
       const exists = settings.rules.some(
         r => r.tag && r.tag.toLowerCase() === key
       );
@@ -157,7 +175,10 @@
   // ── Colorization ───────────────────────────────────────────────────────
 
   function hexToRgb(hex) {
-    hex = hex.replace('#', '');
+    if (typeof hex !== 'string') return null;
+    // Require '#' so the raw string is safe to put in CSS border-color/box-shadow.
+    if (!/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(hex.trim())) return null;
+    hex = hex.trim().slice(1);
     if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
     return {
       r: parseInt(hex.substring(0, 2), 16),
@@ -169,12 +190,17 @@
   // ── Pill-level colorization (per-tag, always applied) ──────────────────
 
   function colorizePill(pill, rule) {
-    if (pill.hasAttribute(PILL_ATTR)) return;
+    // No early return on same colour: repainting is free, and a changed rule
+    // colour has to land on a pill we already colored.
+    const rgb = hexToRgb(rule.color);
+    if (!rgb) {
+      if (pill.hasAttribute(PILL_ATTR)) uncolorizePill(pill);
+      return;
+    }
     pill.setAttribute(PILL_ATTR, rule.tag);
     pill.style.setProperty('border-color', rule.color, 'important');
     pill.style.setProperty('border-width', '1px', 'important');
-    const { r, g, b } = hexToRgb(rule.color);
-    pill.style.setProperty('background-color', `rgba(${r}, ${g}, ${b}, 0.12)`, 'important');
+    pill.style.setProperty('background-color', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.12)`, 'important');
   }
 
   function uncolorizePill(pill) {
@@ -187,7 +213,9 @@
   // ── Row-level colorization (handles single-tag and multi-tag rows) ─────
 
   function applyRowColorization(row, tags, ruleMap) {
-    row.setAttribute(COLORIZED_ATTR, tags.join(','));
+    // Clear mode-specific properties first so a mode switch can't leave stripes
+    // behind. Same task, so the browser paints once.
+    resetRowStyles(row);
 
     const mode = settings.highlightMode || 'border-left';
     const opacity = settings.bgOpacity || 0.10;
@@ -197,7 +225,7 @@
       var colors = [];
       for (var i = 0; i < tags.length; i++) {
         var rule = ruleMap.get(tags[i].toLowerCase());
-        if (rule) colors.push(rule.color);
+        if (rule && hexToRgb(rule.color)) colors.push(rule.color);
       }
 
       if (colors.length > 0) {
@@ -229,6 +257,7 @@
         var rule = ruleMap.get(tags[i].toLowerCase());
         if (!rule) continue;
         var rgb = hexToRgb(rule.color);
+        if (!rgb) continue;
         r += rgb.r; g += rgb.g; b += rgb.b;
         count++;
       }
@@ -245,12 +274,15 @@
 
   // ── Cleanup ────────────────────────────────────────────────────────────
 
-  function removeRowColorization(row) {
-    row.removeAttribute(COLORIZED_ATTR);
-    row.style.removeProperty('border-left');
+  function resetRowStyles(row) {
     row.style.removeProperty('padding-left');
     row.style.removeProperty('background-color');
     row.style.removeProperty('box-shadow');
+  }
+
+  function removeRowColorization(row) {
+    row.removeAttribute(COLORIZED_ATTR);
+    resetRowStyles(row);
   }
 
   function removeAllColorization() {
@@ -263,7 +295,7 @@
 
   /** Snapshot the current DOM row order so we can restore it later. */
   function snapshotRowOrder(tbody) {
-    var rows = tbody.querySelectorAll('tr');
+    var rows = tbody.rows;
     var alreadyDone = false;
     for (var i = 0; i < rows.length; i++) {
       if (rows[i].hasAttribute('data-ts-original-pos')) { alreadyDone = true; break; }
@@ -279,7 +311,7 @@
   function restoreOriginalOrder() {
     var tbody = document.querySelector('table.tb tbody');
     if (!tbody) return;
-    var rows = Array.from(tbody.querySelectorAll('tr'));
+    var rows = Array.from(tbody.rows);
     var hasPos = rows.some(function (r) { return r.hasAttribute('data-ts-original-pos'); });
     if (!hasPos) return;
     // Fallback position for rows added after the snapshot
@@ -290,7 +322,8 @@
       return pa - pb;
     });
     for (var i = 0; i < rows.length; i++) {
-      tbody.appendChild(rows[i]);
+      var ref = tbody.children[i] || null;
+      if (ref !== rows[i]) tbody.insertBefore(rows[i], ref);
     }
   }
 
@@ -305,7 +338,7 @@
     var tbody = document.querySelector('table.tb tbody');
     if (!tbody) return;
     snapshotRowOrder(tbody);
-    var rows = Array.from(tbody.querySelectorAll('tr'));
+    var rows = Array.from(tbody.rows);
     if (rows.length < 2) return;
 
     var ruleMap = buildRuleMap();
@@ -381,9 +414,15 @@
     }
 
     // ── Pass 4: reorder DOM (tagged first, then untagged) ──────────────────
-    for (var n = 0; n < rows.length; n++) { tbody.removeChild(rows[n]); }
-    for (var p = 0; p < rowTags.length; p++) { tbody.appendChild(rowTags[p].row); }
-    for (var q = 0; q < untagged.length; q++) { tbody.appendChild(untagged[q]); }
+    // Only rows that are out of place get moved, so an already-sorted table
+    // produces zero DOM writes (and therefore no flicker).
+    var target = [];
+    for (var p = 0; p < rowTags.length; p++) target.push(rowTags[p].row);
+    for (var q = 0; q < untagged.length; q++) target.push(untagged[q]);
+    for (var n = 0; n < target.length; n++) {
+      var ref = tbody.children[n] || null;
+      if (ref !== target[n]) tbody.insertBefore(target[n], ref);
+    }
   }
 
   // ── Tag discovery ─────────────────────────────────────────────────────
@@ -426,64 +465,89 @@
 
   // ── Main scan ──────────────────────────────────────────────────────────
 
-  function scanAndColorize() {
-    if (!settings.enabled) return;
-    if (busy) return;                         // already doing our own work
-    if (Date.now() - lastScanTime < 1000) return;  // cooldown: max 1 scan/sec
-
-    busy = true;
-
-    // Toggle CSS hook for bg-tint-dependent styles
-    const useBg = settings.highlightMode === 'bg-tint' || settings.highlightMode === 'both';
-    document.documentElement.classList.toggle('ts-bg-highlight', useBg);
-
-    // 1. Discover all tag pills on the page
-    const hits = findTagElements(document.body);
-    if (hits.length === 0) { busy = false; return; }
-
-    // 2. Collect unique tags & ensure they have rules
-    const discovered = [...new Set(hits.map(function (h) { return h.tag; }))];
-    ensureRulesForTags(discovered);
-
-    // 3. Rebuild rule map (may have new entries from ensureRulesForTags)
-    const ruleMap = buildRuleMap();
-
-    // 4. Group hits by row so multi-tag machines are handled together
-    const rowMap = new Map();  // row -> { tags: Set, pills: [{pill, rule}] }
-    for (var i = 0; i < hits.length; i++) {
-      var hit = hits[i];
-      var rule = ruleMap.get(hit.tag.toLowerCase());
-      if (!rule) continue;
-      var row = findRow(hit.el);
-      if (!row) continue;
-
-      if (!rowMap.has(row)) {
-        rowMap.set(row, { tags: new Set(), pills: [] });
-      }
-      var entry = rowMap.get(row);
-      entry.tags.add(rule.tag);
-      entry.pills.push({ pill: hit.pill, rule: rule });
+  function scanAndColorize(opts) {
+    opts = opts || {};
+    if (!settings.enabled) return false;
+    if (busy) return false;                         // already doing our own work
+    // Cooldown guards observer-triggered scans only. Explicit changes (popup,
+    // enable toggle, Force rescan) must repaint immediately — and a scan that is
+    // throttled is rescheduled, never dropped, so a new machine can't be missed.
+    if (!opts.force && Date.now() - lastScanTime < SCAN_GAP) {
+      clearTimeout(scanTimer);
+      scanTimer = setTimeout(function () {
+        if (isAlive()) scanAndColorize();
+      }, SCAN_GAP - (Date.now() - lastScanTime));
+      return false;
     }
 
-    // 5. Apply colorization — pills first, then rows (if mode allows)
-    var pillOnly = settings.highlightMode === 'pill-only';
-    rowMap.forEach(function (entry, row) {
-      // Color each pill individually (pill coloring always visible)
-      for (var p = 0; p < entry.pills.length; p++) {
-        var pr = entry.pills[p];
-        colorizePill(pr.pill, pr.rule);
-      }
-      // Row coloring: skip in pill-only mode
-      if (!pillOnly) {
-        var tagsArr = Array.from(entry.tags);
-        applyRowColorization(row, tagsArr, ruleMap);
-      }
-    });
+    busy = true;
+    try {
+      // Toggle CSS hook for bg-tint-dependent styles
+      const useBg = settings.highlightMode === 'bg-tint' || settings.highlightMode === 'both';
+      document.documentElement.classList.toggle('ts-bg-highlight', useBg);
 
-    // 5. Auto-sort if the sort toggle is enabled
-    if (settings.sortEnabled) sortRowsByTag();
-    busy = false;
-    lastScanTime = Date.now();
+      // 1. Discover all tag pills on the page (an empty result still runs the
+      //    leftover sweep below, so vanished tags don't leave stale colours)
+      const hits = findTagElements(document.body);
+
+      // 2. Collect unique tags, ensure live ones have rules
+      const discovered = [...new Set(hits.map(function (h) { return h.tag; }))];
+      ensureRulesForTags(discovered);
+
+      // 3. Rebuild rule map (may have new entries from ensureRulesForTags)
+      const ruleMap = buildRuleMap();
+
+      // 4. Group hits by row so multi-tag machines are handled together
+      const rowMap = new Map();  // row -> { tags: Set, pills: [{pill, rule}] }
+      const livePills = new Set();
+      for (var i = 0; i < hits.length; i++) {
+        var hit = hits[i];
+        var rule = ruleMap.get(hit.tag.toLowerCase());
+        if (!rule) continue;
+        var row = findRow(hit.el);
+        if (!row) continue;
+
+        if (!rowMap.has(row)) {
+          rowMap.set(row, { tags: new Set(), pills: [] });
+        }
+        var entry = rowMap.get(row);
+        entry.tags.add(rule.tag);
+        entry.pills.push({ pill: hit.pill, rule: rule });
+        livePills.add(hit.pill);
+      }
+
+      // 5. Paint in place — no teardown, so nothing blanks out mid-change
+      var pillOnly = settings.highlightMode === 'pill-only';
+      rowMap.forEach(function (entry, row) {
+        for (var p = 0; p < entry.pills.length; p++) {
+          var pr = entry.pills[p];
+          colorizePill(pr.pill, pr.rule);
+        }
+        var tagsArr = Array.from(entry.tags);
+        row.setAttribute(COLORIZED_ATTR, tagsArr.join(','));  // sort bookkeeping, all modes
+        if (pillOnly) resetRowStyles(row);
+        else applyRowColorization(row, tagsArr, ruleMap);
+      });
+
+      // 6. Strip leftovers: deleted rules, tags gone from the table, mode change
+      document.querySelectorAll('[' + PILL_ATTR + ']').forEach(function (pill) {
+        if (!livePills.has(pill)) uncolorizePill(pill);
+      });
+      document.querySelectorAll('[' + COLORIZED_ATTR + ']').forEach(function (row) {
+        if (!rowMap.has(row)) removeRowColorization(row);
+      });
+
+      // 7. Auto-sort if the sort toggle is enabled
+      if (settings.sortEnabled) sortRowsByTag();
+      return true;
+    } finally {
+      // MutationObserver callbacks fire after this function returns; discard the
+      // mutations our own DOM writes just queued so they never trigger a rescan.
+      if (observer) observer.takeRecords();
+      if (bodyObserver) bodyObserver.takeRecords();
+      busy = false;
+      lastScanTime = Date.now();
+    }
   }
 
   function debouncedScan() {
@@ -498,6 +562,7 @@
 
   function startObserver() {
     if (observer) observer.disconnect();
+    if (bodyObserver) { bodyObserver.disconnect(); bodyObserver = null; }
     const table = document.querySelector('table.tb');
     const root = table || document.body;
 
@@ -512,24 +577,25 @@
     });
     observer.observe(root, { childList: true, subtree: true });
 
-    // Also watch body for table replacement
+    // Tailscale re-renders the table itself, which detaches the observer above.
+    // Watch body for a replacement table and rebind to it.
     if (root !== document.body) {
-      const bodyOb = new MutationObserver((mutations) => {
+      bodyObserver = new MutationObserver((mutations) => {
         if (busy) return;
         for (const m of mutations) {
           if (m.type !== 'childList') continue;
           for (const node of m.addedNodes) {
             if (node.nodeType !== 1) continue;
             if (node.tagName === 'TABLE' && node.classList.contains('tb')) {
-              debouncedScan(); return;
+              startObserver(); debouncedScan(); return;
             }
             if (node.querySelectorAll && node.querySelectorAll('table.tb').length) {
-              debouncedScan(); return;
+              startObserver(); debouncedScan(); return;
             }
           }
         }
       });
-      bodyOb.observe(document.body, { childList: true, subtree: true });
+      bodyObserver.observe(document.body, { childList: true, subtree: true });
     }
   }
 
@@ -538,8 +604,8 @@
   async function rescan() {
     if (!isAlive()) return;
     await loadSettings();
-    removeAllColorization();
-    if (settings.enabled) scanAndColorize();
+    if (!settings.enabled) { removeAllColorization(); return; }
+    scanAndColorize({ force: true });
   }
 
   // ── Message handling ───────────────────────────────────────────────────
@@ -575,10 +641,9 @@
     if (!isAlive()) return;
     injectStyles();
     await loadSettings();
-    if (settings.enabled) {
-      scanAndColorize();
-      startObserver();
-    }
+    // Observer always runs: enabling later must not need a page reload
+    scanAndColorize();
+    startObserver();
   }
 
   if (document.readyState === 'loading') {
