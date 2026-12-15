@@ -414,6 +414,20 @@ await runScenario('hiddenTags tombstone', S({
   t.check(!cfg2.rules.some((r) => r.tag === 'tag:prod'), 'rescan does not resurrect', JSON.stringify(cfg2.rules));
 });
 
+await runScenario('force rescan after all rules deleted re-discovers tags', S({
+  rules: [], hiddenTags: ['tag:prod'],
+}), [{ name: 'a', tags: ['prod'] }], async (t) => {
+  let s = await snap();
+  t.check(s[0].colored === null, 'starts hidden', JSON.stringify(s[0]));
+  await ev('__t.sendMessage({ action: "rescan" })');
+  s = await snap();
+  t.check(s[0].colored === 'tag:prod', 'rescan colors cleared tag', JSON.stringify(s[0]));
+  await t.wait(450);
+  const cfg = JSON.parse(await ev('JSON.stringify(__t.getSettings())'));
+  t.check(cfg.rules.some((r) => r.tag === 'tag:prod'), 'rule re-created', JSON.stringify(cfg.rules));
+  t.check(cfg.hiddenTags.length === 0, 'tombstones lifted', JSON.stringify(cfg.hiddenTags));
+});
+
 await runScenario('force rescan bypasses cooldown, keeps absent rules', S({
   rules: [
     { tag: 'tag:prod', color: '#ef4444', sortable: true },
@@ -542,7 +556,7 @@ await runScenario('own mutations discarded after observer scan', S({
   t.check(sets === 0, 'nothing saved during idle', sets);
 });
 
-async function runPopupClear() {
+async function runPopupRescan() {
   const loaded = cdp.waitEvent('Page.loadEventFired');
   await cdp.send('Page.navigate', { url: FRESH_PAGE });
   await loaded;
@@ -555,44 +569,49 @@ async function runPopupClear() {
       document.body.innerHTML = ${JSON.stringify(body)};
       const state = { stored: { tsColorizerSettings: {
         enabled: true,
-        rules: [{ tag: 'tag:prod', color: '#ef4444' }, { tag: 'tag:web', color: '#3b82f6' }],
+        rules: [{ tag: 'tag:prod', color: '#ef4444' }],
         hiddenTags: ['tag:old'],
-      } }, setCalls: 0 };
+      } }, sent: [] };
       window.chrome = {
         storage: {
           local: {
             get: async (k) => ({ [k]: structuredClone(state.stored[k]) }),
-            set: (obj) => { state.stored = Object.assign({}, state.stored, structuredClone(obj)); state.setCalls++; },
+            set: (obj) => { state.stored = Object.assign({}, state.stored, structuredClone(obj)); },
           },
           onChanged: { addListener() {} },
         },
-        tabs: { query: async () => [], sendMessage: async () => ({}) },
+        tabs: {
+          query: async () => [{ id: 7 }],
+          sendMessage: (id, msg) => new Promise((resolve) => {
+            state.sent.push({ id, msg });
+            setTimeout(() => resolve({}), 30);
+          }),
+        },
         runtime: { id: 'popup-smoke' },
       };
-      window.confirm = () => true;
       window.__p = state;
     })()`);
     await ev(popupSrc);
     await wait(50);
-    await ev("document.getElementById('resetBtn').click()");
-    await wait(20);
-    const cfg = JSON.parse(await ev('JSON.stringify(__p.stored.tsColorizerSettings)'));
-    checks.push({ ok: cfg.rules.length === 0, label: 'rules emptied', extra: JSON.stringify(cfg.rules) });
-    const hidden = cfg.hiddenTags.map((t) => String(t).toLowerCase()).sort();
+    checks.push({ ok: (await ev("document.getElementById('resetBtn')")) === null, label: 'no Clear all rules button', extra: '' });
+    await ev("document.getElementById('scanBtn').click()");
+    checks.push({ ok: (await ev("document.getElementById('scanBtn').textContent")) === 'Scanning...', label: 'button shows progress', extra: '' });
+    await wait(80);
+    const sent = JSON.parse(await ev('JSON.stringify(__p.sent)'));
     checks.push({
-      ok: hidden.join(',') === 'tag:old,tag:prod,tag:web',
-      label: 'cleared tags tombstoned', extra: JSON.stringify(cfg.hiddenTags),
+      ok: sent.length === 1 && sent[0].id === 7 && sent[0].msg.action === 'rescan',
+      label: 'Force rescan messages the tab', extra: JSON.stringify(sent),
     });
-    checks.push({ ok: (await ev("document.getElementById('restoreHiddenBtn').style.display")) === 'block', label: 'restore button shown', extra: '' });
+    checks.push({ ok: (await ev("document.getElementById('scanBtn').textContent")) === 'Force rescan', label: 'button label restored', extra: '' });
   } catch (err) {
     checks.push({ ok: false, label: 'popup scenario threw', extra: err.message });
   }
   for (const c of checks) {
-    console.log(`${c.ok ? '✓' : '✗'} popup clear all rules: ${c.label}${c.ok ? '' : ' — ' + c.extra}`);
+    console.log(`${c.ok ? '✓' : '✗'} popup force rescan: ${c.label}${c.ok ? '' : ' — ' + c.extra}`);
   }
   if (!checks.every((c) => c.ok)) failed++;
 }
-await runPopupClear();
+await runPopupRescan();
 
 if (failed) {
   console.error(`\n${failed} scenario(s) failed`);

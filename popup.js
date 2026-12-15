@@ -266,22 +266,6 @@
       });
     };
 
-    var reset = $('resetBtn');
-    if (reset) reset.onclick = function () {
-      if (!rules.length) return;
-      if (!confirm('Hide all tag rules? Tags stay hidden until you click Restore hidden tags.')) return;
-      // Tombstone every current tag, or the next scan re-discovers and recreates the rules
-      rules.forEach(function (rule) {
-        var key = String(rule.tag).toLowerCase();
-        if (key && !hiddenTags.some(function (t) { return String(t).toLowerCase() === key; })) {
-          hiddenTags.push(rule.tag);
-        }
-      });
-      rules = [];
-      saveSettingsNow();
-      render();
-    };
-
     var sort = $('sortToggle');
     if (sort) sort.onchange = function () {
       sortEnabled = sort.checked;

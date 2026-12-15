@@ -605,6 +605,9 @@
     if (!isAlive()) return;
     await loadSettings();
     if (!settings.enabled) { removeAllColorization(); return; }
+    // No rules left (e.g. after every rule was deleted): a manual Force rescan is a
+    // fresh rediscovery, so lift the tombstones that are blocking discovery.
+    if (settings.rules.length === 0) settings.hiddenTags = [];
     scanAndColorize({ force: true });
   }
 

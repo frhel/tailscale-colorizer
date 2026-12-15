@@ -32,7 +32,7 @@ Chrome extension (Manifest V3) that colorizes machines on `console.tailscale.com
 - **`SCAN_GAP` throttle**: 1s minimum between observer-triggered scans. A throttled scan is re-scheduled via `scanTimer`, never dropped. Explicit calls pass `{ force: true }` and skip the throttle.
 - **`debouncedScan()`**: 300ms debounce on MutationObserver-triggered scans.
 - **In-place repaint**: `scanAndColorize()` patches pills/rows and sweeps leftovers (`[data-ts-pill]` / `[data-ts-colorized]` not in the current scan) instead of clearing everything first. `applyRowColorization()` calls `resetRowStyles()` before writing, so mode switches leave no stale stripes.
-- **`hiddenTags` tombstone**: deleting a rule in the popup pushes its tag into `hiddenTags`; "Clear all rules" tombstones every current tag. `ensureRulesForTags()` skips tombstoned tags so discovery cannot resurrect a rule. "Restore hidden tags" empties the list.
+- **`hiddenTags` tombstone**: deleting a rule in the popup pushes its tag into `hiddenTags`. `ensureRulesForTags()` skips tombstoned tags so discovery cannot resurrect a rule. "Restore hidden tags" empties the list; `rescan()` also empties it when `settings.rules.length === 0` so Force rescan re-discovers after every rule was deleted.
 - **`snapshotRowOrder()` / `restoreOriginalOrder()`**: One-time snapshot of `data-ts-original-pos` for sort toggle off → restore. Reorder moves only out-of-place rows.
 - **`sortRowsByTag()`**: Frequency mode (grouping by most-shared tag) or alphabetical (first sortable tag). Respects per-rule `sortable` boolean. Reads rows via `tbody.rows` (direct rows only, no nested tables).
 - **`ensureRulesForTags()`**: Auto-creates rules with deterministic `paletteColor()` hash (12-color palette). Sets `sortable: true`.

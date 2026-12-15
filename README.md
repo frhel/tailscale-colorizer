@@ -236,7 +236,7 @@ All settings are stored under the key `tsColorizerSettings` in `chrome.storage.l
 | `sortEnabled` | `boolean` | `false` | Whether to reorder the machines table by tag. |
 | `sortMode` | `string` | `"frequency"` | Sort strategy. `"frequency"` groups by most-shared sortable tag; `"alphabetical"` sorts by first sortable tag. |
 | `rules` | `array` | `[]` | Array of tag rule objects. Each has shape `{ tag: string, color: string, sortable: boolean }`. Auto-populated by discovery; colors can be customized in the popup. |
-| `hiddenTags` | `array` | `[]` | Tags the user deleted or cleared. Auto-discovery must not re-create a rule for them; emptied by **Restore hidden tags**. |
+| `hiddenTags` | `array` | `[]` | Tags the user deleted or cleared. Auto-discovery must not re-create a rule for them; emptied by **Restore hidden tags** or a **Force rescan** with an empty `rules` list. |
 | `highlightMode` | `string` | `"border-left"` | Row-level colorization mode. One of `"border-left"`, `"bg-tint"`, `"both"`, `"pill-only"`. |
 | `bgOpacity` | `number` | `0.10` | Background tint opacity, range 0.03–0.20 (controlled by a slider mapping 3–20). |
 
@@ -264,9 +264,9 @@ Each element in the `rules` array:
 2. **Delete** — removing a rule moves the tag into `hiddenTags`, so the next scan cannot resurrect it (the old behaviour re-created the rule immediately, which made deleting look broken).
 3. **Restore** — **Restore hidden tags (n)** clears `hiddenTags`; the next scan re-creates the rules with the same deterministic palette colors.
 
-**Clear all rules** moves every current tag into `hiddenTags` and empties `rules`, so the page goes uncolored instead of the tags being auto-discovered right back. Use **Restore hidden tags (n)** to bring them back.
+To get every tag back at once, delete all rules and click **Force rescan**: when no rules exist, it clears the tombstones and re-discovers tags from the page. **Restore hidden tags (n)** also brings deleted tags back.
 
-Rules are never dropped automatically when a tag is absent from the page — a filtered or partially loaded view would otherwise wipe your colour choices. Rules go away only when you delete them or click **Clear all rules**.
+Rules are never dropped automatically when a tag is absent from the page — a filtered or partially loaded view would otherwise wipe your colour choices. Rules go away only when you delete them.
 
 ### Storage validation in background.js
 
@@ -356,7 +356,7 @@ The extension loads directly from source. To test changes:
 
 - **Extension update races**: When the extension updates while a Tailscale tab is open, the content script's context is invalidated. The `isAlive()` guard prevents errors, but the user must **refresh the tab** to re-inject the new content script. A future enhancement could auto-refresh or prompt the user.
 
-- **No data persistence for removed machines**: If a machine is deleted from Tailscale, its tag rule stays until you delete it in the popup or click **Clear all rules** (which tombstones all current tags). Deleting a rule individually tombstones it immediately.
+- **No data persistence for removed machines**: If a machine is deleted from Tailscale, its tag rule stays until you delete it in the popup, which tombstones it immediately.
 
 - **`chrome.tabs.sendMessage` can fail silently**: If no Tailscale tab is open, **Force rescan** has nothing to talk to. Settings changes are unaffected — they travel through storage.
 
