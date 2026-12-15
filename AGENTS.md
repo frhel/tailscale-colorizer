@@ -32,7 +32,7 @@ Chrome extension (Manifest V3) that colorizes machines on `console.tailscale.com
 - **`SCAN_GAP` throttle**: 1s minimum between observer-triggered scans. A throttled scan is re-scheduled via `scanTimer`, never dropped. Explicit calls pass `{ force: true }` and skip the throttle.
 - **`debouncedScan()`**: 300ms debounce on MutationObserver-triggered scans.
 - **In-place repaint**: `scanAndColorize()` patches pills/rows and sweeps leftovers (`[data-ts-pill]` / `[data-ts-colorized]` not in the current scan) instead of clearing everything first. `applyRowColorization()` calls `resetRowStyles()` before writing, so mode switches leave no stale stripes.
-- **`hiddenTags` tombstone**: deleting a rule in the popup pushes its tag into `hiddenTags`; `ensureRulesForTags()` skips tombstoned tags so discovery cannot resurrect a rule. Cleared by "Restore hidden tags".
+- **`hiddenTags` tombstone**: deleting a rule in the popup pushes its tag into `hiddenTags`; "Clear all rules" tombstones every current tag. `ensureRulesForTags()` skips tombstoned tags so discovery cannot resurrect a rule. "Restore hidden tags" empties the list.
 - **`snapshotRowOrder()` / `restoreOriginalOrder()`**: One-time snapshot of `data-ts-original-pos` for sort toggle off → restore. Reorder moves only out-of-place rows.
 - **`sortRowsByTag()`**: Frequency mode (grouping by most-shared tag) or alphabetical (first sortable tag). Respects per-rule `sortable` boolean. Reads rows via `tbody.rows` (direct rows only, no nested tables).
 - **`ensureRulesForTags()`**: Auto-creates rules with deterministic `paletteColor()` hash (12-color palette). Sets `sortable: true`.
@@ -58,7 +58,7 @@ Multi-tag rows: pills colored individually. Row gets stacked box-shadow stripes 
 }
 ```
 
-Rules are auto-discovered. `sortable` defaults to `true` and is checked with `!== false` for backward compat. The popup renders it as a `SORTED` / `SKIP` pill (no icon). `hiddenTags` holds deleted tags; "Restore hidden tags (n)" empties it.
+Rules are auto-discovered. `sortable` defaults to `true` and is checked with `!== false` for backward compat. The popup renders it as a `SORTED` / `SKIP` pill (no icon). `hiddenTags` holds deleted/cleared tags; "Restore hidden tags (n)" empties it.
 
 ## Injected CSS
 

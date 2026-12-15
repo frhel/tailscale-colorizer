@@ -542,6 +542,58 @@ await runScenario('own mutations discarded after observer scan', S({
   t.check(sets === 0, 'nothing saved during idle', sets);
 });
 
+async function runPopupClear() {
+  const loaded = cdp.waitEvent('Page.loadEventFired');
+  await cdp.send('Page.navigate', { url: FRESH_PAGE });
+  await loaded;
+  const html = fs.readFileSync(path.join(ROOT, 'popup.html'), 'utf8');
+  const body = html.slice(html.indexOf('<body>') + 6, html.indexOf('<script src="popup.js">'));
+  const popupSrc = fs.readFileSync(path.join(ROOT, 'popup.js'), 'utf8');
+  const checks = [];
+  try {
+    await ev(`(() => {
+      document.body.innerHTML = ${JSON.stringify(body)};
+      const state = { stored: { tsColorizerSettings: {
+        enabled: true,
+        rules: [{ tag: 'tag:prod', color: '#ef4444' }, { tag: 'tag:web', color: '#3b82f6' }],
+        hiddenTags: ['tag:old'],
+      } }, setCalls: 0 };
+      window.chrome = {
+        storage: {
+          local: {
+            get: async (k) => ({ [k]: structuredClone(state.stored[k]) }),
+            set: (obj) => { state.stored = Object.assign({}, state.stored, structuredClone(obj)); state.setCalls++; },
+          },
+          onChanged: { addListener() {} },
+        },
+        tabs: { query: async () => [], sendMessage: async () => ({}) },
+        runtime: { id: 'popup-smoke' },
+      };
+      window.confirm = () => true;
+      window.__p = state;
+    })()`);
+    await ev(popupSrc);
+    await wait(50);
+    await ev("document.getElementById('resetBtn').click()");
+    await wait(20);
+    const cfg = JSON.parse(await ev('JSON.stringify(__p.stored.tsColorizerSettings)'));
+    checks.push({ ok: cfg.rules.length === 0, label: 'rules emptied', extra: JSON.stringify(cfg.rules) });
+    const hidden = cfg.hiddenTags.map((t) => String(t).toLowerCase()).sort();
+    checks.push({
+      ok: hidden.join(',') === 'tag:old,tag:prod,tag:web',
+      label: 'cleared tags tombstoned', extra: JSON.stringify(cfg.hiddenTags),
+    });
+    checks.push({ ok: (await ev("document.getElementById('restoreHiddenBtn').style.display")) === 'block', label: 'restore button shown', extra: '' });
+  } catch (err) {
+    checks.push({ ok: false, label: 'popup scenario threw', extra: err.message });
+  }
+  for (const c of checks) {
+    console.log(`${c.ok ? '✓' : '✗'} popup clear all rules: ${c.label}${c.ok ? '' : ' — ' + c.extra}`);
+  }
+  if (!checks.every((c) => c.ok)) failed++;
+}
+await runPopupClear();
+
 if (failed) {
   console.error(`\n${failed} scenario(s) failed`);
   cleanup();

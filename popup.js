@@ -268,10 +268,16 @@
 
     var reset = $('resetBtn');
     if (reset) reset.onclick = function () {
-      if (!rules.length && !hiddenTags.length) return;
-      if (!confirm('Clear all tag rules and hidden tags? Colors reset to auto-assigned.')) return;
+      if (!rules.length) return;
+      if (!confirm('Hide all tag rules? Tags stay hidden until you click Restore hidden tags.')) return;
+      // Tombstone every current tag, or the next scan re-discovers and recreates the rules
+      rules.forEach(function (rule) {
+        var key = String(rule.tag).toLowerCase();
+        if (key && !hiddenTags.some(function (t) { return String(t).toLowerCase() === key; })) {
+          hiddenTags.push(rule.tag);
+        }
+      });
       rules = [];
-      hiddenTags = [];
       saveSettingsNow();
       render();
     };
