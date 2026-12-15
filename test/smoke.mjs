@@ -589,6 +589,8 @@ async function runPopupRescan() {
         },
         runtime: { id: 'popup-smoke' },
       };
+      state.closed = 0;
+      window.close = () => { state.closed++; };
       window.__p = state;
     })()`);
     await ev(popupSrc);
@@ -603,6 +605,11 @@ async function runPopupRescan() {
       label: 'Force rescan messages the tab', extra: JSON.stringify(sent),
     });
     checks.push({ ok: (await ev("document.getElementById('scanBtn').textContent")) === 'Force rescan', label: 'button label restored', extra: '' });
+    await ev("document.hasFocus = () => false; window.dispatchEvent(new Event('blur'));");
+    await wait(140);
+    checks.push({ ok: (await ev('__p.closed')) === 1, label: 'closes when focus leaves', extra: await ev('__p.closed') });
+    await ev("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));");
+    checks.push({ ok: (await ev('__p.closed')) === 2, label: 'closes on Escape', extra: await ev('__p.closed') });
   } catch (err) {
     checks.push({ ok: false, label: 'popup scenario threw', extra: err.message });
   }

@@ -18,6 +18,7 @@
   let bgOpacity = 0.10;
   let saveTimer = null;
   let lastSaved = '';           // JSON of our last write, so our own save doesn't re-render
+  let pickingColor = false;     // native color picker holds focus; don't self-close
 
   // ── Safe storage wrapper ───────────────────────────────────────────────
   // Guards against chrome.storage being undefined in corrupted browser states.
@@ -132,7 +133,7 @@
     input.value = rule.color || '#888888';
 
     // Clicking the swatch opens the native color picker
-    swatch.onclick = function () { input.click(); };
+    swatch.onclick = function () { pickingColor = true; input.click(); };
 
     // Live swatch preview while dragging the picker (no save)
     input.oninput = function () {
@@ -141,6 +142,7 @@
 
     // Only save when the user confirms the color
     input.onchange = function () {
+      pickingColor = false;
       rule.color = input.value;
       swatch.style.backgroundColor = input.value;
       saveSettingsNow();
@@ -227,6 +229,25 @@
     }
   }
 
+  // ── Dismiss when the popup loses focus ───────────────────────────────
+
+  function wireDismiss() {
+    window.addEventListener('focus', function () { pickingColor = false; });
+    window.addEventListener('blur', function () {
+      // The native color picker takes focus; only close if focus left for good
+      setTimeout(function () {
+        if (!pickingColor && !document.hasFocus()) window.close();
+      }, 100);
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) window.close();
+    });
+    window.addEventListener('pagehide', function () { window.close(); });
+    window.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') window.close();
+    });
+  }
+
   // ── Event wiring ───────────────────────────────────────────────────────
 
   function wire() {
@@ -308,6 +329,8 @@
   } catch (_) {}
 
   // ── Init ───────────────────────────────────────────────────────────────
+
+  wireDismiss();
 
   retry(function () {
     return loadSettings().then(function () {
